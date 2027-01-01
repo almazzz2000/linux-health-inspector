@@ -1,0 +1,104 @@
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+import json
+import lhi
+
+
+class InspectorTests(unittest.TestCase):
+    def test_cpu(self):
+        self.assertEqual(lhi.usage([0]*8, [30,0,10,40,20,0,0,0]), (40,20))
+
+    def test_reset(self):
+        with self.assertRaises(ValueError):
+            lhi.usage([1]*8, [0]*8)
+
+    def test_order(self):
+        for states, expected in [(["UNKNOWN","WARN","CRIT"],"CRIT"),
+                                 (["UNKNOWN","WARN"],"WARN"), (["OK","UNKNOWN"],"UNKNOWN")]:
+            self.assertEqual(lhi.overall([dict(status=x) for x in states]), expected)
+
+    def snapshot(self, path="/"):
+        options = SimpleNamespace(smart=[], interval=0.1, lang="ru", no_systemd=True,
+                                  path=[path], warn=80, crit=90)
+        with patch("lhi.cpu", side_effect=[[0]*8, [0,0,0,100,0,0,0,0]]), \
+             patch("lhi.memory", return_value=dict(MemAvailable=5,MemTotal=100,SwapTotal=0)), \
+             patch("lhi.time.sleep"):
+            return lhi.inspect(options)
+
+    def test_ram(self):
+        rows = {r["check"]:r["status"] for r in self.snapshot()["checks"]}
+        self.assertEqual(rows["RAM"], "CRIT")
+        self.assertEqual(rows["Swap"], "OK")
+
+    def test_reserved_blocks(self):
+        stat = SimpleNamespace(f_blocks=110, f_bfree=30, f_bavail=20,
+                               f_frsize=4096, f_files=100, f_ffree=10)
+        with patch("lhi.os.statvfs", return_value=stat):
+            disk, inode = self.snapshot()["checks"][-2:]
+            self.assertEqual(disk["status"], "WARN")
+            self.assertEqual(inode["status"], "CRIT")
+
+    def test_missing(self):
+        self.assertEqual(self.snapshot("/proc/never-here")["checks"][-1]["status"], "UNKNOWN")
+
+    def test_html(self):
+        self.assertIn("&lt;script&gt;", lhi.render(self.snapshot("/<script>"), "html"))
+
+    def test_json(self):
+        data = self.snapshot()
+        self.assertEqual(json.loads(lhi.render(data, "json")), data)
+
+    def test_units(self):
+        with patch("lhi.subprocess.run", return_value=SimpleNamespace(stdout=b"demo.service loaded failed failed Demo\n")):
+            self.assertEqual(lhi.failed(), ["demo.service"])
+
+class ExtendedTests(unittest.TestCase):
+    def test_smart(self):
+        for rc, health, expected in [(0,True,"OK"), (8,False,"CRIT"), (2,True,"UNKNOWN"),
+                                     (0,False,"CRIT"), (64,True,"WARN"), (0,None,"UNKNOWN")]:
+            result = SimpleNamespace(returncode=rc,stdout=json.dumps({"smart_status":{"passed":health}}))
+            with patch("lhi.subprocess.run",return_value=result):
+                self.assertEqual(lhi.smart("/dev/sda")[0],expected)
+
+    def test_nfs(self):
+        raw = """device host:/data mounted on /mail with fstype nfs4 statvers=1.1
+ per-op statistics
+ READ: 20 24 2 0 0 0 0 0
+ WRITE: 10 11 0 0 0 0 0 0
+device /dev/sda mounted on / with fstype ext4
+device server:/files mounted on /mnt with fstype nfs statvers=1.0"""
+        first, second = lhi.nfs_stats(raw)
+        self.assertEqual((first["ops"], first["retries"], first["timeouts"]), (30,5,2))
+        self.assertEqual(second["count"],0)
+
+    def test_net_reset(self):
+        with self.assertRaises(ValueError):
+            lhi.net_delta([1,0,0,0],[0,0,0,0])
+
+    def test_packets(self):
+        self.assertEqual(lhi.net_delta([9,3,1,1],[9,4,3,1]), [0,1,2,0])
+
+    def test_task_identity(self):
+        start = ({"D":{"10":"1","11":"2"},"Z":{}},0)
+        end = ({"D":{"10":"1","11":"3"},"Z":{"23":"4"}},0)
+        with patch("lhi.process_states",side_effect=[start,end]):
+            rows = {r["check"]:r for r in InspectorTests().snapshot()["checks"]}
+            self.assertEqual(rows["Tasks D"]["value"],"1 · PID 10")
+            self.assertEqual(rows["Tasks Z"]["status"],"OK")
+
+    def test_no_smart_default(self):
+        with patch("lhi.smart") as fn:
+            InspectorTests().snapshot()
+            fn.assert_not_called()
+
+    def test_oom(self):
+        original = lhi.Path.read_text
+        def read(path, *args, **kwargs):
+            if str(path) == "/proc/vmstat":
+                return "oom_kill 4\n"
+            return original(path,*args,**kwargs)
+        with patch.object(lhi.Path,"read_text",read):
+            row = next(x for x in InspectorTests().snapshot()["checks"] if x["check"]=="OOM kills")
+            self.assertEqual(row["status"],"WARN")
+            self.assertTrue(row["value"].startswith("4 "))
