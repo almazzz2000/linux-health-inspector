@@ -12,7 +12,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 LEVELS = {"OK": 0, "UNKNOWN": 3, "WARN": 1, "CRIT": 2}
 
 
@@ -126,6 +126,114 @@ def smart(device):
     if passed is not True:
         return "UNKNOWN", "No SMART status"
     return ("WARN" if rc else "OK"), f"PASSED · rc={rc}"
+
+
+def distro(path=Path("/etc/os-release")):
+    try:
+        values = {}
+        for line in path.read_text().splitlines():
+            key, _, value = line.partition("=")
+            values[key] = value.strip().strip('"').strip("'")
+        return values.get("PRETTY_NAME") or values.get("ID", "Linux")
+    except (OSError, UnicodeError):
+        return "Linux"
+
+
+def md_health(folder):
+    state = (folder / "array_state").read_text().strip()
+    if state in ("inactive", "clear", "suspended", "broken"):
+        return "WARN", state
+    level = (folder / "level").read_text().strip()
+    if level in ("raid0", "linear"):
+        return "OK", f"{level} · {state}"
+    degraded = int((folder / "degraded").read_text())
+    action = (folder / "sync_action").read_text().strip()
+    status = "CRIT" if degraded else "WARN" if action != "idle" else "OK"
+    return status, f"{level} · {state} · degraded={degraded} · {action}"
+
+
+def temperature(sensor):
+    base = str(sensor)[:-5]
+    value = int(sensor.read_text()) / 1000
+    if not -80 <= value <= 250:
+        raise ValueError("invalid temperature")
+    limits = []
+    for field in ("max", "crit"):
+        try:
+            n = int(Path(base + field).read_text()) / 1000
+            limits.append(n if n > 0 else None)
+        except FileNotFoundError:
+            limits.append(None)
+    warn, crit = limits
+    status = "OK" if warn or crit else "UNKNOWN"
+    if warn and value >= warn:
+        status = "WARN"
+    if crit and value >= crit:
+        status = "CRIT"
+    info = f"{value:g} °C"
+    for label, limit in zip(("max", "crit"), limits):
+        if limit:
+            info += f" · {label} {limit:g} °C"
+    return status, info
+
+
+def query(command, timeout=10):
+    return subprocess.run(command, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+                          capture_output=True, timeout=timeout, check=True,
+                          text=True, encoding="utf-8", errors="replace").stdout
+
+
+def duplicate_packages(raw):
+    versions = {}
+    for line in raw.splitlines():
+        name, arch, version = line.split()
+        if name.startswith(("kernel-image-", "kernel-modules-")) or name in (
+                "kernel", "kernel-core", "kernel-modules", "gpg-pubkey"):
+            continue
+        versions.setdefault((name, arch), set()).add(version)
+    return [f"{n}.{a} ({', '.join(sorted(v))})" for (n, a), v in sorted(versions.items())
+            if len(v) > 1]
+
+
+def kernel_summary(raw):
+    categories = {}
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        msg = json.loads(line).get("MESSAGE", "")
+        kind = "other"
+        for label, pattern in (("I/O", r"I/O error|blk_update_request|nvme.*timeout"),
+                               ("FS", r"ext4-fs|xfs|btrfs|nfs:"),
+                               ("OOM", r"out of memory|oom-kill|killed process"),
+                               ("hardware", r"hardware error|machine check|edac")):
+            if re.search(pattern, str(msg), re.I):
+                kind = label
+                break
+        categories[kind] = categories.get(kind, 0) + 1
+    return categories
+
+
+def fanotify(root=Path("/proc")):
+    groups, denied = [], 0
+    for proc in root.iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            name = (proc / "comm").read_text(errors="replace").strip()
+            count = 0
+            for fd in (proc / "fd").iterdir():
+                try:
+                    if os.readlink(fd) in ("anon_inode:[fanotify]", "anon_inode:fanotify"):
+                        count += 1
+                except FileNotFoundError:
+                    continue
+            if count or name.lower().startswith(("kesl", "klnagent")):
+                groups.append(f"{name} PID {proc.name} · fanotify={count}")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            denied += 1
+    return groups, denied
 
 
 def inspect(args):
@@ -253,6 +361,60 @@ def inspect(args):
                "Verify backups and disk health" if state == "CRIT" else
                "Check smartctl, permissions and standby mode"))
 
+    def raid():
+        folders = sorted(Path("/sys/block").glob("md*/md"))
+        if not folders:
+            add("MD RAID", "OK" if Path("/sys/block").is_dir() else "UNKNOWN",
+                tr("Нет видимых массивов", "No visible arrays"))
+        for folder in folders:
+            label = "MD " + folder.parent.name
+            def check():
+                status, info = md_health(folder)
+                add(label, status, info, "cat /proc/mdstat")
+            run(label, check)
+
+    def sensors():
+        files = sorted(Path("/sys/class/hwmon").glob("hwmon*/temp*_input"))
+        if not files:
+            add("hwmon", "UNKNOWN", tr("Нет датчиков", "No sensors"), "sensors")
+        for sensor in files:
+            label = sensor.parent.name + "/" + sensor.stem.split("_")[0]
+            def check():
+                status, value = temperature(sensor)
+                chip = (sensor.parent / "name").read_text().strip()
+                add(chip + " " + label, status, value, "sensors")
+            run(label, check)
+
+    def packages():
+        data = query(["rpm", "-qa", "--qf", "%{NAME} %{ARCH} %{EPOCH}:%{VERSION}-%{RELEASE}\\n"], 30)
+        if not data.strip():
+            raise ValueError("empty RPM database")
+        items = duplicate_packages(data)
+        add("RPM", "WARN" if items else "OK", f"{len(items)} " + ", ".join(items[:10]),
+            tr("Проверьте допустимость параллельных версий", "Review parallel versions"))
+
+    def journal():
+        cmd = ["journalctl", "--no-pager", "-q", "-k", "-b", "-o", "json", "-n"]
+        if not query(cmd + ["1"]).strip():
+            add("Kernel", "UNKNOWN", tr("Журнал недоступен", "Journal unavailable"), "journalctl -k -b")
+            return
+        stats = kernel_summary(query(cmd + ["200", "-p", "err"]))
+        value = " · ".join(f"{key}={count}" for key, count in stats.items())
+        add("Kernel", "WARN" if stats else "OK", value or "0", "journalctl -k -b -p err")
+
+    def watchers():
+        groups, denied = fanotify()
+        value = "; ".join(groups[:20]) or tr("Не обнаружены", "None observed")
+        if denied:
+            value += f" · skipped={denied}"
+        add("fanotify / KESL", "UNKNOWN" if denied else "OK", value,
+            tr("Часть процессов недоступна", "Partial process visibility"))
+
+    run("MD RAID", raid)
+    for name, check in (("sensors", sensors), ("rpm", packages),
+                        ("journal", journal), ("fanotify", watchers)):
+        if getattr(args, name, False):
+            run(name, check)
     samples = {}
     run("Net", lambda: samples.update(net=network()))
     run("Tasks", lambda: samples.update(ps=process_states()))
@@ -275,7 +437,7 @@ def inspect(args):
         run("Disk " + path, lambda: disk(path))
     if not args.no_systemd:
         run("systemd", services)
-    return dict(version=VERSION, utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    return dict(distro=distro(), version=VERSION, utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 kernel=platform.release(), interval=args.interval, lang=args.lang,
                 status=overall(rows), checks=rows)
 
@@ -284,7 +446,7 @@ def render(data, fmt):
     if fmt == "json":
         return json.dumps(data, ensure_ascii=False, indent=2)
     title = "Linux Health Inspector · " + data["status"]
-    meta = f'{data["utc"]} · Linux {data["kernel"]} · v{VERSION}'
+    meta = f'{data["utc"]} · {data.get('distro','Linux')} · Linux {data["kernel"]} · v{VERSION}'
     if fmt == "text":
         return "\n".join([title, meta] + [
             "{status:7} {check:22} {value}  {advice}".format(**r) for r in data["checks"]])
@@ -297,6 +459,14 @@ def render(data, fmt):
                         for k in ("check", "status", "value", "advice"))
         body += f'<tr class="{row["status"]}">{cells}</tr>'
     ru = data["lang"] == "ru"
+    cards = ""
+    for row in data["checks"]:
+        if "number" not in row or not row["value"].split(" ")[0].endswith("%"):
+            continue
+        percent = min(100, max(0, row["number"]))
+        cards += (f'<article class="{row["status"]}"><strong>{html.escape(row["check"])}</strong>'
+                  f'<b>{percent:.1f}%</b><div><i style="width:{percent:.2f}%"></i></div>'
+                  f'<small>WARN ≥ {row["warn"]}% · CRIT ≥ {row["crit"]}%</small></article>')
     buttons = ""
     for key in ["ALL", "CRIT", "WARN", "UNKNOWN", "OK"]:
         count = sum(key == "ALL" or r["status"] == key for r in data["checks"])
@@ -326,10 +496,14 @@ tr:hover{background:#f4fafb}[hidden]{display:none!important}
 @media(max-width:680px){thead{display:none}table,tbody,tr,td{display:block}
 tr{padding:10px;border-bottom:2px solid #e2eaf1}td{padding:2px;border:0}td:empty{display:none}
 td:nth-child(-n+2){display:inline-block;margin-right:8px}}
-@media print{nav{display:none}body{padding:0;background:white}header,header p{color:black}tr{break-inside:avoid}}
+section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(204px,100%),1fr));gap:12px;margin:18px 0}
+article{background:white;padding:16px;border:1px solid #e1e8ed;border-radius:12px;overflow-wrap:anywhere}
+article b{float:right;color:var(--ink)}article div{height:7px;background:#edf2f6;margin:13px 0 7px;clear:both}
+article i{display:block;height:100%;background:var(--ink)}small{color:#516379}
+@media print{article{break-inside:avoid}nav{display:none}body{padding:0;background:white}header,header p{color:black}tr{break-inside:avoid}}
 </style>""" + f"""<header><h1>{html.escape(title)}</h1>
 <p>{html.escape(meta)} · Δ {data['interval']} s</p></header>
-<nav>{buttons}<input type="search" aria-label="{search}" placeholder="{search}">
+<section>{cards}</section><nav>{buttons}<input type="search" aria-label="{search}" placeholder="{search}">
 <button onclick="window.print()">{print_label}</button></nav>
 <table><thead><tr>{heads}</tr></thead><tbody>{body}</tbody></table>
 <p id="empty" hidden>{empty}</p>""" + """
@@ -365,6 +539,10 @@ def main(argv=None):
     parser.add_argument("--no-systemd", action="store_true")
     parser.add_argument("--smart", action="append", default=[], metavar="DEVICE",
                         help="Read SMART health for an explicit /dev device, repeatable")
+    parser.add_argument("--sensors", action="store_true", help="Read hwmon temperatures")
+    parser.add_argument("--rpm", action="store_true", help="Check RPM package versions")
+    parser.add_argument("--journal", action="store_true", help="Summarize kernel errors this boot")
+    parser.add_argument("--fanotify", action="store_true", help="List visible fanotify FDs and KESL processes")
     args = parser.parse_args(argv)
     for device in args.smart:
         if not re.fullmatch(r"/dev/[a-zA-Z0-9_-]+", device):

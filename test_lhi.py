@@ -102,3 +102,64 @@ device server:/files mounted on /mnt with fstype nfs statvers=1.0"""
             row = next(x for x in InspectorTests().snapshot()["checks"] if x["check"]=="OOM kills")
             self.assertEqual(row["status"],"WARN")
             self.assertTrue(row["value"].startswith("4 "))
+
+
+class LinuxTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = lhi.Path(tmp.name)
+
+    def test_md(self):
+        for state, missing, action, result in [
+            ("active", 0, "idle", "OK"), ("active", 1, "recover", "CRIT"),
+            ("active", 0, "resync", "WARN"), ("inactive", 0, "idle", "WARN")
+        ]:
+            for field, value in dict(array_state=state, level="raid1", degraded=missing,
+                                     sync_action=action).items():
+                (self.root / field).write_text(str(value))
+            self.assertEqual(lhi.md_health(self.root)[0], result)
+
+    def test_sensor(self):
+        sensor = self.root / "temp1_input"
+        sensor.write_text("77000")
+        self.assertEqual(lhi.temperature(sensor)[0], "UNKNOWN")
+        (self.root / "temp1_max").write_text("77000")
+        self.assertEqual(lhi.temperature(sensor)[0], "WARN")
+        (self.root / "temp1_crit").write_text("95000")
+        sensor.write_text("95000")
+        self.assertEqual(lhi.temperature(sensor)[0], "CRIT")
+
+    def test_rpm(self):
+        data = """vim x86_64 1
+vim i586 2
+vim x86_64 3
+kernel-image-6.12 x86_64 1
+kernel-image-6.12 x86_64 2"""
+        self.assertEqual(lhi.duplicate_packages(data), ["vim.x86_64 (1, 3)"])
+
+    def test_kernel(self):
+        raw = "\n".join(json.dumps(dict(MESSAGE=m)) for m in
+                        ["I/O error", "BTRFS error", "Out of memory", "EDAC", "unknown"])
+        self.assertEqual(lhi.kernel_summary(raw),dict({"I/O":1,"FS":1,"OOM":1,"hardware":1,"other":1}))
+
+    def test_fanotify(self):
+        proc = self.root / "731"
+        (proc / "fd").mkdir(parents=True)
+        (proc / "comm").write_text("kesl")
+        (proc / "fd/5").symlink_to("anon_inode:[fanotify]")
+        (proc / "fd/6").symlink_to("anon_inode:inotify")
+        self.assertEqual(lhi.fanotify(self.root), (["kesl PID 731 · fanotify=1"],0))
+
+    def test_os_release(self):
+        path = self.root / "os-release"
+        for name in ("ALT Server 11", "Astra Linux 1.8"):
+            path.write_text(f'PRETTY_NAME="{name}"\n')
+            self.assertEqual(lhi.distro(path),name)
+
+    def test_dashboard(self):
+        import demo
+        result = lhi.render(demo.demo(), "html")
+        self.assertEqual(result.count("<article "),6)
+        self.assertIn("width:93.12%",result)

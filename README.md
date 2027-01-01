@@ -36,6 +36,24 @@ Reports may contain kernel version, paths and unit names. Review before sharing.
 Run tests with `python3 -m unittest -v`. Contributions should include a regression
 test and sanitized examples. Do not post production logs or credentials.
 
+## 0.3.0 diagnostics
+
+```sh
+# ALT Linux (RPM)
+python3 lhi.py --lang en --rpm --journal --sensors --fanotify --interval 5 --format html > report.html
+# Astra Linux (dpkg)
+python3 lhi.py --lang en --journal --sensors --fanotify --interval 5 --format html > report.html
+```
+
+Use Python 3.9+. Distribution labels come from /etc/os-release. ALT and Astra detection is fixture-tested only.
+
+- Linux MD arrays are checked by default via sysfs. Missing members trigger CRIT, ongoing sync without degradation triggers WARN. Hardware RAID and ZFS are outside scope.
+- hwmon temperatures use device max and crit limits. Readings without either limit are UNKNOWN.
+- Kernel summary counts up to 200 recent err-or-higher journal entries from this boot without exporting raw messages. Journal permissions apply.
+- RPM flags distinct versions per name and architecture, excluding common parallel kernel packages and keys. Review before taking action. No packages are changed.
+- fanotify lists up to 20 visible holders or processes named like kesl and klnagent. File descriptors alone do not prove scanning or latency. Restricted procfs visibility can hide processes silently.
+- Dashboard cards summarize the full sample. Search and filters affect table rows only. Review package names, process names and PIDs before sharing.
+
 ## 0.2.0 diagnostics
 
 ```sh
