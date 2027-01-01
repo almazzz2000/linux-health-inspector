@@ -1,14 +1,15 @@
-# Linux Health Inspector v0.2.0
+# Linux Health Inspector v0.3.0
 
-A single-file Linux diagnostic utility with no Python package dependencies.
+- Linux MD software RAID health and sync status via sysfs, enabled by default.
+- Optional hwmon temperatures with sensor-specific limits (`--sensors`).
+- Current-boot kernel error categories (`--journal`).
+- Read-only RPM parallel-version check grouped by architecture (`--rpm`).
+- Visible fanotify descriptor counts and KESL process names (`--fanotify`).
+- Offline dashboard with resource cards, thresholds, distribution labels and search.
 
-- Check explicit disks with smartctl JSON and report unavailable drives separately.
-- Read NFS client operation counts, estimated retransmissions and major timeouts from procfs.
-- Compare uninterruptible and zombie processes across two samples using PID and start time.
-- Report kernel OOM kill count since boot and RX/TX error and drop deltas.
-- Filter, search and print offline HTML reports. Generate a synthetic sample with demo.py.
+Run `python3 lhi.py --sensors --journal --fanotify --format html > report.html`.
+For RPM systems add `--rpm`. See README.ru.md for ALT Linux and Astra Linux examples.
+Native ALT and Astra validation is pending. Limited permissions can produce UNKNOWN or partial results.
+An open fanotify descriptor does not establish a performance problem.
 
-Run `python3 lhi.py --interval 5`. For SMART use `python3 lhi.py --smart /dev/sda`
-with smartmontools and appropriate device permissions. SMART is opt-in.
-The default run includes new checks, so exit codes may change on the same host.
-Read the README before integrating into alerting.
+The demo contains synthetic values only. Verify the archive and demo with `sha256sum -c SHA256SUMS`.
