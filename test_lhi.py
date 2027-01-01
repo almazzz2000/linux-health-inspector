@@ -163,3 +163,60 @@ kernel-image-6.12 x86_64 2"""
         result = lhi.render(demo.demo(), "html")
         self.assertEqual(result.count("<article "),6)
         self.assertIn("width:93.12%",result)
+
+
+class OfflineTests(unittest.TestCase):
+    def test_io(self):
+        rates = lhi.disk_rates([0]*7, [10,2048,100,10,4096,300,1600], 2)
+        self.assertEqual(rates, dict(iops=10, read_mib_s=0.5, write_mib_s=1,
+                                     await_ms=20, busy_pct=80))
+        self.assertIsNone(lhi.disk_rates([0]*7,[0]*7,1)["await_ms"])
+
+    def test_password_dates(self):
+        for value, expected in [("Jan 01, 2001","CRIT"), ("2001-01-01","CRIT"),
+                                ("never","OK"), ("password must be changed","CRIT")]:
+            self.assertEqual(lhi.password_expiry("Password expires : " + value)[0],expected)
+
+    def test_engines(self):
+        for engine in ("podman","docker"):
+            with patch("lhi.query",return_value="running|Up 2 hours (unhealthy)\nexited|Exited (1)"):
+                self.assertEqual(lhi.containers(engine)[0],"WARN")
+            with patch("lhi.query",return_value="running|Up 2 hours (healthy)"):
+                self.assertEqual(lhi.containers(engine)[0],"OK")
+
+    def test_changes(self):
+        old = dict(status="OK",value="40%",number=40)
+        new = dict(status="WARN",value="87%",number=87)
+        data = lhi.compare({"RAM":old,"stable":old,"gone":old},
+                           {"RAM":new,"stable":old,"<b>":new},"ru")
+        self.assertEqual(len(data["checks"]),3)
+        html = lhi.render(data,"html")
+        self.assertIn("Δ +47.00", html)
+        self.assertIn("&lt;b&gt;", html)
+        self.assertNotIn("stable",html)
+        self.assertEqual(lhi.compare({},{},"en")["status"],"OK")
+
+    def test_bad_json(self):
+        with patch("lhi.Path.read_text", return_value='{"checks":[null]}'):
+            with self.assertRaises(ValueError):
+                lhi.read_snapshot("bad.json")
+
+    def test_tls_thresholds(self):
+        with patch("lhi.subprocess.run",return_value=SimpleNamespace(stdout=b"notAfter=stub")), \
+             patch("lhi.time.time",return_value=1000000):
+            for days,status in [(-1,"CRIT"),(7,"CRIT"),(30,"WARN"),(31,"OK")]:
+                with patch("lhi.ssl.cert_time_to_seconds",return_value=1000000 + days*86400):
+                    self.assertEqual(lhi.certificate(b"test")[0],status)
+
+    def test_routes(self):
+        args = SimpleNamespace(smart=[], interval=.1, lang="en", no_systemd=True, path=[],
+                               warn=80,crit=90,network=True,dns=["localhost"],route=["127.0.0.1"])
+        def response(cmd,*args):
+            if "-j" in cmd:
+                return '[{"ifname":"eth0","mtu":1500,"flags":["UP"],"operstate":"UP"}]'
+            return "127.0.0.1 STREAM localhost" if cmd[0]=="getent" else "local 127.0.0.1 dev lo"
+        with patch("lhi.query",side_effect=response):
+            rows = {r["check"]:r for r in lhi.inspect(args)["checks"]}
+        self.assertIn("1500",rows["MTU eth0"]["value"])
+        self.assertEqual(rows["DNS localhost"]["status"],"OK")
+        self.assertEqual(rows["Route 127.0.0.1"]["status"],"OK")

@@ -16,3 +16,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m unittest -v
       - run: python lhi.py --version
+      - name: Check Linux routes, MTU and offline comparison
+        run: |
+          python lhi.py --network --dns localhost --route 127.0.0.1 --io --interval 0.2 --format json > snapshot.json || test $? -le 3
+          python -c 'import json; d=json.load(open("snapshot.json")); states={r["check"]:r["status"] for r in d["checks"]}; assert all(states[k]=="OK" for k in ["DNS localhost","Route 127.0.0.1","MTU lo"])'
+          python lhi.py --compare snapshot.json snapshot.json --format html > changes.html

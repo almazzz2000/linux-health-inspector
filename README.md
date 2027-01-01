@@ -3,7 +3,7 @@
 [Русская документация](README.ru.md) · Apache-2.0 · Python 3.9+
 
 Take a one-shot Linux health snapshot over SSH. Copy just lhi.py to the host.
-No pip, daemon, root privileges or telemetry. Optional systemd checks use systemctl.
+Base checks need no pip, daemon or root privileges. Optional systemd checks use systemctl.
 
 ```sh
 python3 lhi.py --lang en
@@ -35,6 +35,32 @@ Reports may contain kernel version, paths and unit names. Review before sharing.
 
 Run tests with `python3 -m unittest -v`. Contributions should include a regression
 test and sanitized examples. Do not post production logs or credentials.
+
+## 0.4.0 · Offline deployment
+
+Copy lhi.py and SHA256SUMS from the same release. No package downloads at runtime.
+
+```sh
+grep '  lhi.py$' SHA256SUMS | sha256sum -c -
+umask 077
+python3 lhi.py --network --io --interval 5 --format json > before.json
+python3 lhi.py --network --io --interval 5 --format json > after.json
+python3 lhi.py --compare before.json after.json --lang en --format html > changes.html
+```
+
+Capture the second report after the event on the same host with matching options.
+Comparison is offline and reports changed states and values only, including additions
+and removals (UNKNOWN). Overall status covers changes only. Check the original reports
+for unchanged critical conditions. Percentage deltas are percentage points.
+
+- --network reads default routes and link MTUs via iproute2. An up link below 1280 triggers WARN. This is not path MTU discovery. --route 127.0.0.1 queries a route without sending probes.
+- --dns localhost uses getent ahosts, including hosts files and configured resolvers.
+- --cert reads the first local PEM certificate. --tls localhost:443 connects to that explicit destination. Both need openssl and check expiry only (WARN within 30 days, CRIT within 7). No identity or chain validation, no STARTTLS.
+- --containers docker uses the local Unix socket. Repeat with podman for local CLI mode. Unhealthy containers, abnormal exits and selected failed states trigger WARN.
+- --password root reads local password expiration via chage (WARN within 14 days, CRIT when due or forced). No hashes are collected.
+- --io samples /proc/diskstats without writes. Read/write IOPS, throughput, await and busy time are per device. Do not sum partitions with parent disks. Busy ≥95% is advisory.
+
+Optional commands and privileges vary. Use only approved internal targets. Reports may contain sensitive system details. Keep them private.
 
 ## 0.3.0 diagnostics
 

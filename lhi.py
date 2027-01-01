@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Read-only Linux health snapshot. Python 3.9+."""
 import argparse
+import ipaddress
+import socket
+import ssl
+from datetime import date
 import html
 import json
 import os
@@ -12,7 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 LEVELS = {"OK": 0, "UNKNOWN": 3, "WARN": 1, "CRIT": 2}
 
 
@@ -178,7 +182,10 @@ def temperature(sensor):
 
 
 def query(command, timeout=10):
-    return subprocess.run(command, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+    if command[0] == "podman":
+        env.update({k: os.environ[k] for k in ("HOME", "XDG_RUNTIME_DIR", "USER") if k in os.environ})
+    return subprocess.run(command, env=env,
                           capture_output=True, timeout=timeout, check=True,
                           text=True, encoding="utf-8", errors="replace").stdout
 
@@ -236,6 +243,119 @@ def fanotify(root=Path("/proc")):
     return groups, denied
 
 
+def disk_sample():
+    result = {}
+    for line in Path("/proc/diskstats").read_text().splitlines():
+        p = line.split()
+        if len(p) >= 14 and not re.fullmatch(r"(ram|loop)\d+", p[2]):
+            result[p[2]] = tuple(int(p[i]) for i in (3, 5, 6, 7, 9, 10, 12))
+    return time.monotonic(), result
+
+
+def disk_rates(before, after, seconds):
+    reads, rs, rt, writes, ws, wt, busy = net_delta(before, after)
+    ops = reads + writes
+    return dict(iops=round(ops / seconds, 2), read_mib_s=round(rs / 2048 / seconds, 3),
+                write_mib_s=round(ws / 2048 / seconds, 3),
+                await_ms=round((rt + wt) / ops, 2) if ops else None,
+                busy_pct=round(busy / (10 * seconds), 2))
+
+
+def certificate(pem):
+    result = subprocess.run(["openssl", "x509", "-noout", "-enddate"], input=pem,
+                            capture_output=True, timeout=5, check=True,
+                            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    expiry = ssl.cert_time_to_seconds(result.stdout.decode().strip().split("=", 1)[1])
+    seconds = expiry - time.time()
+    state = "CRIT" if seconds <= 7 * 86400 else "WARN" if seconds <= 30 * 86400 else "OK"
+    return state, datetime.fromtimestamp(expiry, timezone.utc).isoformat() + f" ({seconds/86400:.1f} d)"
+
+
+def tls_leaf(endpoint):
+    host, sep, port = endpoint.rpartition(":")
+    if not sep or not host or not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise ValueError("host:port")
+    host = host.strip("[]")
+    # Read expiry only, including for self-signed internal certificates.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, int(port)), timeout=5) as conn:
+        with context.wrap_socket(conn, server_hostname=host) as tls:
+            return ssl.DER_cert_to_PEM_cert(tls.getpeercert(binary_form=True)).encode()
+
+
+def password_expiry(raw):
+    for line in raw.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() != "Password expires":
+            continue
+        value = value.strip()
+        if value == "never":
+            return "OK", value
+        if "must be changed" in value:
+            return "CRIT", value
+        try:
+            day = date.fromisoformat(value)
+        except ValueError:
+            month, num, year = value.replace(",", "").split()
+            months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+            day = date(int(year), months.index(month) + 1, int(num))
+        left = (day - datetime.now(timezone.utc).date()).days
+        return ("CRIT" if left <= 0 else "WARN" if left <= 14 else "OK"), f"{day} ({left} d)"
+    raise ValueError("chage output")
+
+
+def containers(engine):
+    command = (["docker", "--host", "unix:///var/run/docker.sock"] if engine == "docker"
+               else ["podman", "--remote=false"])
+    raw = query(command + ["ps", "-a", "--format", "{{.State}}|{{.Status}}"])
+    counts = {}
+    issues = 0
+    for line in raw.splitlines():
+        state, detail = line.lower().split("|", 1)
+        counts[state] = counts.get(state, 0) + 1
+        if state in ("dead", "restarting", "unknown", "stopping") or re.search(
+                r"unhealthy|exited \([1-9]", detail):
+            issues += 1
+    return ("WARN" if issues else "OK"), " ".join(
+        [f"{k}={v}" for k, v in sorted(counts.items())] + [f"issues={issues}"])
+
+
+def read_snapshot(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
+        raise ValueError("Expected LHI JSON")
+    result = {}
+    for row in data["checks"]:
+        if (not isinstance(row, dict) or not all(isinstance(row.get(k), str)
+                for k in ("check", "status", "value")) or row["status"] not in LEVELS):
+            raise ValueError("Invalid check")
+        if row["check"] in result:
+            raise ValueError("Repeated check: " + row["check"])
+        result[row["check"]] = row
+    return result
+
+
+def compare(before, after, lang):
+    rows = []
+    for key in sorted(before.keys() | after.keys()):
+        old, new = before.get(key), after.get(key)
+        def describe(row):
+            return row["status"] + " " + row["value"] if row else "—"
+        if describe(old) == describe(new):
+            continue
+        state = new["status"] if new else "UNKNOWN"
+        delta = ""
+        if old and new and all(type(r.get("number")) in (float, int) for r in (old, new)):
+            delta = f' · Δ {new["number"] - old["number"]:+.2f}'
+        rows.append(dict(check=key, status=state, value=describe(old) + " → " + describe(new) + delta,
+                         advice="", before=describe(old), after=describe(new)))
+    return dict(version=VERSION, utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                lang=lang, comparison=True, checks=rows,
+                status=overall(rows) if rows else "OK")
+
+
 def inspect(args):
     rows = []
 
@@ -254,6 +374,12 @@ def inspect(args):
     def run(name, fn):
         try:
             fn()
+        except subprocess.CalledProcessError as err:
+            add(name, "UNKNOWN", f"{err.cmd[0]} · exit {err.returncode}",
+                tr("Проверьте права и доступность службы", "Check permissions and service availability"))
+        except FileNotFoundError as err:
+            add(name, "UNKNOWN", str(err.filename or "FileNotFoundError"),
+                tr("Проверьте наличие файла или команды", "Check file or command availability"))
         except (OSError, ValueError, LookupError, ArithmeticError, subprocess.SubprocessError) as err:
             add(name, "UNKNOWN", type(err).__name__,
                 tr("Проверьте доступность источника и права.", "Check availability and permissions."))
@@ -415,11 +541,91 @@ def inspect(args):
                         ("journal", journal), ("fanotify", watchers)):
         if getattr(args, name, False):
             run(name, check)
+    def disks():
+        start, first = samples["disks"]
+        stop, last = disk_sample()
+        if not (first or last):
+            raise ValueError("No visible devices")
+        for dev in sorted(first.keys() | last.keys()):
+            def rate():
+                values = disk_rates(first[dev], last[dev], stop - start)
+                wait = values["await_ms"]
+                value = ("{iops} IOPS · R/W {read_mib_s}/{write_mib_s} MiB/s · "
+                         "{busy_pct}% busy").format(**values)
+                if wait is not None:
+                    value += f" · await {wait} ms"
+                add("I/O " + dev, "WARN" if values["busy_pct"] >= 95 else "OK",
+                    value, "iostat -xz 1 5")
+                rows[-1]["rates"] = values
+            run("I/O " + dev, rate)
+
+    def default_route(family):
+        raw = query(["ip", family, "route", "show", "default"])
+        add("Default " + family, "OK", raw.strip() or tr("Нет", "None"))
+
+    def routes():
+        links = json.loads(query(["ip", "-j", "link", "show"]))
+        for link in links:
+            mtu = int(link["mtu"])
+            add("MTU " + link["ifname"], "WARN" if mtu < 1280 and "UP" in link["flags"] else "OK",
+                f"{mtu} · {link['operstate']}", "ip -d link show")
+
+    def resolve(host):
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", host):
+            raise ValueError("hostname")
+        try:
+            raw = query(["getent", "ahosts", host], 6)
+        except subprocess.CalledProcessError as err:
+            if err.returncode != 2:
+                raise
+            add("DNS " + host, "WARN", tr("Имя не разрешено", "Unresolved"), "getent ahosts")
+            return
+        addresses = sorted({line.split()[0] for line in raw.splitlines() if line.strip()})
+        add("DNS " + host, "OK" if addresses else "WARN", ", ".join(addresses), "getent ahosts")
+
+    def route(dest):
+        ip = str(ipaddress.ip_address(dest))
+        try:
+            value = query(["ip", "route", "get", ip]).strip().splitlines()[0]
+        except subprocess.CalledProcessError as err:
+            if "unreachable" not in str(err.stderr).lower():
+                raise
+            add("Route " + dest, "WARN", tr("Нет маршрута", "Unreachable"), "ip route show")
+            return
+        add("Route " + dest, "OK", value)
+
+    def account(name):
+        if name.startswith("-") or name not in {line.split(":")[0] for line in
+                                                Path("/etc/passwd").read_text().splitlines()}:
+            raise ValueError("Local account required")
+        return password_expiry(query(["chage", "-l", name]))
+
+    if getattr(args, "network", False):
+        for family in ("-4", "-6"):
+            run("Default " + family, lambda: default_route(family))
+        run("MTU", routes)
+    for name in dict.fromkeys(getattr(args, "dns", [])):
+        run("DNS " + name, lambda: resolve(name))
+    for dest in dict.fromkeys(getattr(args, "route", [])):
+        run("Route " + dest, lambda: route(dest))
+    for flag, prefix, fn, advice in [
+            ("cert", "PEM ", lambda p: certificate(Path(p).read_bytes()), "openssl x509 -enddate"),
+            ("tls", "TLS ", lambda h: certificate(tls_leaf(h)), "openssl x509 -enddate"),
+            ("password", "Password ", account, "chage -l"),
+            ("containers", "Containers ", containers, "ps -a")]:
+        for item in dict.fromkeys(getattr(args, flag, [])):
+            label = prefix + item
+            run(label, lambda: add(label, *fn(item), advice))
+
     samples = {}
+    if getattr(args, "io", False):
+        run("Disk I/O", lambda: samples.update(disks=disk_sample()))
     run("Net", lambda: samples.update(net=network()))
     run("Tasks", lambda: samples.update(ps=process_states()))
     run("CPU", lambda: samples.update(cpu=cpu()))
     time.sleep(args.interval)
+    if "disks" in samples:
+        run("Disk I/O", disks)
     if "cpu" in samples:
         run("CPU / I/O wait", processors)
     if "net" in samples:
@@ -446,7 +652,13 @@ def render(data, fmt):
     if fmt == "json":
         return json.dumps(data, ensure_ascii=False, indent=2)
     title = "Linux Health Inspector · " + data["status"]
-    meta = f'{data["utc"]} · {data.get("distro","Linux")} · Linux {data["kernel"]} · v{VERSION}'
+    if data.get("comparison"):
+        meta = ("Было → стало · Изменений" if data["lang"] == "ru" else "Before → after · Changes")
+        meta += f': {len(data["checks"])}'
+    else:
+        meta = f'{data["utc"]} · {data.get("distro","Linux")} · Linux {data["kernel"]} · v{VERSION}'
+    if "interval" in data:
+        meta += f" · Δ {data['interval']} s"
     if fmt == "text":
         return "\n".join([title, meta] + [
             "{status:7} {check:22} {value}  {advice}".format(**r) for r in data["checks"]])
@@ -502,7 +714,7 @@ article b{float:right;color:var(--ink)}article div{height:7px;background:#edf2f6
 article i{display:block;height:100%;background:var(--ink)}small{color:#516379}
 @media print{article{break-inside:avoid}nav{display:none}body{padding:0;background:white}header,header p{color:black}tr{break-inside:avoid}}
 </style>""" + f"""<header><h1>{html.escape(title)}</h1>
-<p>{html.escape(meta)} · Δ {data['interval']} s</p></header>
+<p>{html.escape(meta)}</p></header>
 <section>{cards}</section><nav>{buttons}<input type="search" aria-label="{search}" placeholder="{search}">
 <button onclick="window.print()">{print_label}</button></nav>
 <table><thead><tr>{heads}</tr></thead><tbody>{body}</tbody></table>
@@ -543,7 +755,23 @@ def main(argv=None):
     parser.add_argument("--rpm", action="store_true", help="Check RPM package versions")
     parser.add_argument("--journal", action="store_true", help="Summarize kernel errors this boot")
     parser.add_argument("--fanotify", action="store_true", help="List visible fanotify FDs and KESL processes")
+    parser.add_argument("--network", action="store_true", help="Local default routes and link MTUs")
+    parser.add_argument("--route", action="append", default=[], metavar="IP", help="Kernel route lookup")
+    parser.add_argument("--dns", action="append", default=[], metavar="NAME", help="Resolve through NSS")
+    parser.add_argument("--cert", action="append", default=[], metavar="PEM", help="Local certificate expiry")
+    parser.add_argument("--tls", action="append", default=[], metavar="HOST:PORT", help="TLS leaf expiry only")
+    parser.add_argument("--containers", action="append", default=[], choices=("docker", "podman"))
+    parser.add_argument("--password", action="append", default=[], metavar="USER", help="Local password expiry")
+    parser.add_argument("--io", action="store_true", help="Passive disk statistics")
+    parser.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"), help="Compare two JSON reports")
     args = parser.parse_args(argv)
+    if args.compare:
+        try:
+            result = compare(*(read_snapshot(p) for p in args.compare), args.lang)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(render(result, args.format))
+        return LEVELS[result["status"]]
     for device in args.smart:
         if not re.fullmatch(r"/dev/[a-zA-Z0-9_-]+", device):
             parser.error("--smart requires a direct /dev device")
