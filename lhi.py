@@ -446,7 +446,7 @@ def render(data, fmt):
     if fmt == "json":
         return json.dumps(data, ensure_ascii=False, indent=2)
     title = "Linux Health Inspector · " + data["status"]
-    meta = f'{data["utc"]} · {data.get('distro','Linux')} · Linux {data["kernel"]} · v{VERSION}'
+    meta = f'{data["utc"]} · {data.get("distro","Linux")} · Linux {data["kernel"]} · v{VERSION}'
     if fmt == "text":
         return "\n".join([title, meta] + [
             "{status:7} {check:22} {value}  {advice}".format(**r) for r in data["checks"]])
